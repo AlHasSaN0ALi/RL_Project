@@ -6,6 +6,7 @@ __pycache__/
 .pytest_cache/
 tests/
 report/
+results/web_out/
 sample_data/
 sample_out/
 *.log

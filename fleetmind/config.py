@@ -34,6 +34,7 @@ BATTERY_CARRY_DRAIN: float = 0.85
 BATTERY_WAIT_DRAIN: float = 0.08
 BATTERY_CHARGE_RATE: float = 10.0
 BATTERY_LOW_THRESHOLD: float = 25.0
+BATTERY_CRITICAL_THRESHOLD: float = 15.0
 BATTERY_RESUME_THRESHOLD: float = 85.0
 
 # 25 fixed, reproducible evaluation seeds shared across all layouts x loads x controllers

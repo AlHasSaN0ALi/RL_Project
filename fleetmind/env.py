@@ -14,6 +14,7 @@ from fleetmind.config import (
     ACTION_WAIT,
     BATTERY_CARRY_DRAIN,
     BATTERY_CHARGE_RATE,
+    BATTERY_CRITICAL_THRESHOLD,
     BATTERY_LOW_THRESHOLD,
     BATTERY_MAX,
     BATTERY_MOVE_DRAIN,
@@ -43,6 +44,7 @@ class RobotState:
     pos: Coord
     carrying_task_id: Optional[int] = None
     assigned_task_id: Optional[int] = None
+    assigned_charger: Optional[Coord] = None
     battery: float = BATTERY_MAX
     needs_charge: bool = False
     travel_distance: int = 0
@@ -76,7 +78,7 @@ class WarehouseEnv(gym.Env):
 
     metadata = {"render_modes": ["ansi"], "render_fps": 6}
 
-    # Observation breakdown per agent (46-D, bounded in [-1, 1]):
+    # Observation breakdown per agent (50-D, bounded in [-1, 1]):
     #   2  : normalized own position (r / (H-1), c / (W-1))
     #   1  : carrying status (0 or 1)
     #   1  : urgent task flag (0 or 1)
@@ -84,15 +86,16 @@ class WarehouseEnv(gym.Env):
     #   1  : needs_charge flag (0 or 1)
     #   2  : normalized relative (dr, dc) to current target
     #   1  : normalized BFS distance to current target
-    #   2  : normalized relative (dr, dc) to nearest charger
-    #   1  : normalized BFS distance to nearest charger
+    #   2  : normalized relative (dr, dc) to best available charger
+    #   1  : normalized BFS distance to best available charger
     #   9  : local 3x3 static obstacle/wall occupancy centered on robot
     #   9  : local 3x3 other-robot priority map (+1 higher, -1 lower, 0 empty)
     #   9  : local 3x3 dynamic human-worker occupancy map (1 if worker, 0 else)
     #   4  : 1-step BFS shortest-path direction hint (N, S, E, W) toward current target
+    #   4  : distance-2 directional oncoming-robot priority lookahead (N2, S2, E2, W2)
     #   2  : global features [remaining_tasks_frac, time_left_frac]
     #   1  : normalized robot_id (symmetry-breaker)
-    OBS_DIM = 46
+    OBS_DIM = 50
     GLOBAL_STATE_DIM = OBS_DIM * 3  # [own_obs, fleet_mean, fleet_max] for CTDE MAPPO
 
     def __init__(
@@ -227,79 +230,263 @@ class WarehouseEnv(gym.Env):
         obs = self._get_obs()
         return obs, {"metrics": self.get_metrics()}
 
-    def _robot_priority_key(self, r: RobotState) -> Tuple[int, int, int, int]:
-        """Higher priority = smaller tuple: urgent carrying > normal carrying > urgent > normal."""
-        carrying = 0 if r.carrying_task_id is not None else 1
-        urgent = 1
-        tid = r.carrying_task_id if r.carrying_task_id is not None else r.assigned_task_id
-        if tid is not None and self.tasks[tid].is_urgent:
-            urgent = 0
-        target = self._get_target_for_robot(r)
-        dist = self.layout.shortest_distance(r.pos, target) if target is not None else 9999
-        return (carrying, urgent, dist, r.robot_id)
+    def _robot_priority_key(self, r: RobotState) -> Tuple[int, int, int]:
+        """Higher priority = smaller tuple.
+
+        Tier ordering:
+          0: carrying urgent task (not detouring)
+          1: carrying standard task (not detouring)
+          2: needs charge (lowest battery first)
+          3: assigned urgent pickup
+          4: assigned standard pickup
+          5: vacating a charger bay while idle
+          6: idle elsewhere (always yields)
+        """
+        charger_set = set(self.layout.charger_cells)
+        if self.enable_battery and r.needs_charge and self.layout.charger_cells:
+            return (2, int(round(r.battery * 10.0)), r.robot_id)
+
+        if r.carrying_task_id is not None:
+            tier = 0 if self.tasks[r.carrying_task_id].is_urgent else 1
+            tgt = self.tasks[r.carrying_task_id].delivery
+            dist = self.layout.shortest_distance(r.pos, tgt)
+            return (tier, dist, r.robot_id)
+
+        if r.assigned_task_id is not None:
+            tier = 3 if self.tasks[r.assigned_task_id].is_urgent else 4
+            tgt = self.tasks[r.assigned_task_id].pickup
+            dist = self.layout.shortest_distance(r.pos, tgt)
+            return (tier, dist, r.robot_id)
+
+        if self.enable_battery and r.pos in charger_set:
+            return (5, 0, r.robot_id)
+
+        return (6, 9999, r.robot_id)
+
+    def _best_available_charger(
+        self,
+        r: RobotState,
+        claimed: Optional[Set[Coord]] = None,
+    ) -> Tuple[Coord, int]:
+        """Choose the nearest free charging station not occupied by another robot/worker or claimed.
+
+        If another robot is already charging at the closest station while other stations
+        are open, immediately select the closest available station instead of waiting.
+        Only when *every* station is occupied/claimed does it fall back to the station
+        whose occupant will finish soonest (highest battery), tie-broken by BFS distance.
+        """
+        if not self.layout.charger_cells:
+            return r.pos, 0
+
+        charger_set = set(self.layout.charger_cells)
+        if r.needs_charge and r.pos in charger_set:
+            return r.pos, 0
+
+        robot_on_charger: Dict[Coord, RobotState] = {
+            other.pos: other
+            for other in self.robots
+            if other.robot_id != r.robot_id and other.pos in charger_set
+        }
+        worker_on_charger: Set[Coord] = {
+            w.pos for w in self.workers if w.pos in charger_set
+        }
+        claimed_set = claimed if claimed is not None else set()
+
+        unavailable = set(robot_on_charger.keys()) | worker_on_charger | claimed_set
+        available = [c for c in self.layout.charger_cells if c not in unavailable]
+
+        if available:
+            best = min(
+                available,
+                key=lambda c: (self.layout.shortest_distance(r.pos, c), c),
+            )
+            return best, max(0, self.layout.shortest_distance(r.pos, best))
+
+        # All bays are currently occupied or claimed: pick the bay likely to free up soonest
+        def _wait_key(c: Coord) -> Tuple[int, float, int, Coord]:
+            blocked_by_worker = 1 if c in worker_on_charger else 0
+            occ = robot_on_charger.get(c)
+            # Higher occupant battery = closer to finishing charge
+            rem_charge = (BATTERY_RESUME_THRESHOLD - occ.battery) if occ is not None else 50.0
+            return (blocked_by_worker, rem_charge, self.layout.shortest_distance(r.pos, c), c)
+
+        best = min(self.layout.charger_cells, key=_wait_key)
+        return best, max(0, self.layout.shortest_distance(r.pos, best))
+
+    def _assign_chargers(self) -> None:
+        """Dynamically balance charging robots across open charging bays every step."""
+        if not self.enable_battery or not self.layout.charger_cells:
+            for r in self.robots:
+                r.assigned_charger = None
+            return
+
+        charger_set = set(self.layout.charger_cells)
+        claimed: Set[Coord] = set()
+
+        # 1. Clear assignments for robots not needing charge; lock robots already charging on a bay
+        needing: List[RobotState] = []
+        for r in self.robots:
+            if not r.needs_charge:
+                r.assigned_charger = None
+            elif r.pos in charger_set:
+                r.assigned_charger = r.pos
+                claimed.add(r.pos)
+            else:
+                needing.append(r)
+
+        # 2. Assign lowest-battery robots first to distinct available chargers
+        needing.sort(key=lambda r: (r.battery, r.robot_id))
+        for r in needing:
+            best_c, _ = self._best_available_charger(r, claimed=claimed)
+            r.assigned_charger = best_c
+            claimed.add(best_c)
+
+    def _vacate_charger_target(self, r: RobotState) -> Optional[Coord]:
+        """Return an adjacent free non-charger staging cell so idle robots never block a bay."""
+        charger_set = set(self.layout.charger_cells)
+        if r.pos not in charger_set:
+            return None
+        occupied = {other.pos for other in self.robots if other.robot_id != r.robot_id}
+        occupied |= {w.pos for w in self.workers}
+
+        rr, rc = r.pos
+        for a in (1, 0, 2, 3):  # prefer stepping into interior aisles (S/N) first
+            dr, dc = ACTION_DELTAS[a]
+            nr, nc = rr + dr, rc + dc
+            if (
+                self.layout.is_free(nr, nc)
+                and (nr, nc) not in charger_set
+                and (nr, nc) not in occupied
+            ):
+                return (nr, nc)
+
+        # Fallback: nearest unoccupied non-charger spawn cell
+        candidates = [c for c in self.layout.spawn_cells if c not in occupied]
+        if candidates:
+            return min(candidates, key=lambda c: (self.layout.shortest_distance(r.pos, c), c))
+        return None
 
     def _get_target_for_robot(self, r: RobotState) -> Optional[Coord]:
         if self.enable_battery and r.needs_charge and self.layout.charger_cells:
-            ch, _ = self.layout.nearest_charger(r.pos)
+            charger_set = set(self.layout.charger_cells)
+            if r.pos in charger_set:
+                return r.pos
+            # Always re-verify that the assigned charger isn't occupied while another bay is free
+            if r.assigned_charger is not None:
+                occupied_by_other = any(
+                    other.robot_id != r.robot_id and other.pos == r.assigned_charger
+                    for other in self.robots
+                ) or any(w.pos == r.assigned_charger for w in self.workers)
+                if not occupied_by_other:
+                    return r.assigned_charger
+            ch, _ = self._best_available_charger(r)
             return ch
         if r.carrying_task_id is not None:
             return self.tasks[r.carrying_task_id].delivery
         if r.assigned_task_id is not None:
             return self.tasks[r.assigned_task_id].pickup
+        if self.enable_battery and self.layout.charger_cells and r.pos in set(self.layout.charger_cells):
+            return self._vacate_charger_target(r)
         return None
 
+    def _estimated_task_battery_need(self, r: RobotState, task: Task) -> float:
+        """Conservative battery needed to pick up, deliver, and reach a charger afterwards."""
+        d_pick = max(0, self.layout.shortest_distance(r.pos, task.pickup))
+        d_del = max(0, self.layout.shortest_distance(task.pickup, task.delivery))
+        _, d_ch = self.layout.nearest_charger(task.delivery)
+        return (
+            d_pick * BATTERY_MOVE_DRAIN
+            + d_del * BATTERY_CARRY_DRAIN
+            + max(0, d_ch) * BATTERY_MOVE_DRAIN
+            + 5.0
+        )
+
     def _release_and_assign_tasks(self) -> None:
-        """Release newly arrived tasks and assign pending tasks (urgent first) to nearest free robot."""
+        """Release newly arrived tasks, manage battery charging, and assign pending tasks."""
         for t in self.tasks:
             if t.status == TASK_UNRELEASED and t.created_step <= self.step_count:
                 t.status = TASK_PENDING
 
-        # Update battery charging flags
+        # Update battery charging flags (including emergency mid-carry charging detours)
         if self.enable_battery and self.layout.charger_cells:
             for r in self.robots:
-                if r.battery <= BATTERY_LOW_THRESHOLD and r.carrying_task_id is None:
+                if r.needs_charge and r.battery >= BATTERY_RESUME_THRESHOLD:
+                    r.needs_charge = False
+                    r.assigned_charger = None
+                elif not r.needs_charge and r.carrying_task_id is None and r.battery <= BATTERY_LOW_THRESHOLD:
                     r.needs_charge = True
-                    # Release unpicked task so another robot can take it
+                    # Release unpicked task so another charged robot can take it immediately
                     if r.assigned_task_id is not None:
                         t = self.tasks[r.assigned_task_id]
                         if t.status == TASK_ASSIGNED:
                             t.status = TASK_PENDING
                             t.assigned_robot = None
                         r.assigned_task_id = None
-                elif r.needs_charge and r.battery >= BATTERY_RESUME_THRESHOLD:
-                    r.needs_charge = False
+                elif not r.needs_charge and r.carrying_task_id is not None:
+                    # Detour to charge if battery is too critical to finish delivery safely
+                    delivery = self.tasks[r.carrying_task_id].delivery
+                    d_del = max(0, self.layout.shortest_distance(r.pos, delivery))
+                    needed_to_finish = d_del * BATTERY_CARRY_DRAIN + 2.5
+                    if r.battery <= BATTERY_CRITICAL_THRESHOLD and r.battery < needed_to_finish:
+                        r.needs_charge = True
 
         pending = [t for t in self.tasks if t.status == TASK_PENDING]
-        if not pending:
-            return
+        if pending:
+            # Urgent tasks assigned first, then older tasks
+            pending.sort(key=lambda t: (-t.priority, t.created_step, t.task_id))
 
-        # Urgent tasks assigned first, then older tasks
-        pending.sort(key=lambda t: (-t.priority, t.created_step, t.task_id))
+            free_robots = [
+                r
+                for r in self.robots
+                if r.carrying_task_id is None
+                and r.assigned_task_id is None
+                and not r.needs_charge
+                and r.battery > 0.0
+            ]
 
-        free_robots = [
-            r
-            for r in self.robots
-            if r.carrying_task_id is None
-            and r.assigned_task_id is None
-            and not r.needs_charge
-            and r.battery > 0.0
-        ]
+            for task in pending:
+                if not free_robots:
+                    break
+                if self.enable_battery and self.layout.charger_cells:
+                    capable = [
+                        r
+                        for r in free_robots
+                        if r.battery >= BATTERY_RESUME_THRESHOLD
+                        or r.battery >= self._estimated_task_battery_need(r, task)
+                    ]
+                else:
+                    capable = free_robots
 
-        for task in pending:
-            if not free_robots:
-                break
-            best_r = min(
-                free_robots,
-                key=lambda r: (
-                    self.layout.shortest_distance(r.pos, task.pickup),
-                    -r.battery,
-                    r.robot_id,
-                ),
-            )
-            task.status = TASK_ASSIGNED
-            task.assigned_robot = best_r.robot_id
-            best_r.assigned_task_id = task.task_id
-            free_robots.remove(best_r)
+                if not capable:
+                    continue
+
+                best_r = min(
+                    capable,
+                    key=lambda r: (
+                        self.layout.shortest_distance(r.pos, task.pickup),
+                        -r.battery,
+                        r.robot_id,
+                    ),
+                )
+                task.status = TASK_ASSIGNED
+                task.assigned_robot = best_r.robot_id
+                best_r.assigned_task_id = task.task_id
+                free_robots.remove(best_r)
+
+            # Proactively send leftover free robots to charge if their battery is too low
+            # to safely accept any remaining pending task.
+            if self.enable_battery and self.layout.charger_cells:
+                still_pending = [t for t in pending if t.status == TASK_PENDING]
+                if still_pending:
+                    for r in free_robots:
+                        min_need = min(
+                            self._estimated_task_battery_need(r, t) for t in still_pending
+                        )
+                        if r.battery < min_need and r.battery < BATTERY_RESUME_THRESHOLD:
+                            r.needs_charge = True
+
+        # Assign available charging bays so waiting robots switch to open stations
+        self._assign_chargers()
 
     def _step_workers(self) -> None:
         """Move dynamic human workers every 2 steps without stepping onto robots or other workers."""
@@ -344,19 +531,20 @@ class WarehouseEnv(gym.Env):
         r_cfg = self.rewards
         agent_rewards = np.full(self.n_robots, r_cfg.step_penalty, dtype=np.float32)
 
-        # Record pre-move distances to target for progress shaping
+        # Record pre-move targets & distances for consistent progress shaping
+        prev_targets: List[Optional[Coord]] = []
         prev_dists: List[Optional[int]] = []
         for r in self.robots:
             tgt = self._get_target_for_robot(r)
+            prev_targets.append(tgt)
             prev_dists.append(
                 self.layout.shortest_distance(r.pos, tgt) if tgt is not None else None
             )
 
-        # 1. Advance dynamic human workers (half speed, never stepping onto robots)
-        self._step_workers()
+        # 1. Snapshot current human worker cells (the exact positions observed before actions)
         worker_cells: Set[Coord] = {w.pos for w in self.workers}
 
-        # 2. Compute proposed next positions (check battery stalls, walls, human workers)
+        # 2. Compute proposed next positions (check battery stalls, walls, current human workers)
         cur_pos: List[Coord] = [r.pos for r in self.robots]
         proposed: List[Coord] = list(cur_pos)
         stalled: List[bool] = [False] * self.n_robots
@@ -443,26 +631,26 @@ class WarehouseEnv(gym.Env):
                     r.battery = max(0.0, r.battery - drain)
             else:
                 r.wait_steps += 1
-                if self.enable_battery:
+                if self.enable_battery and r.pos not in charger_set:
                     r.battery = max(0.0, r.battery - BATTERY_WAIT_DRAIN)
                 if (
                     not collided[i]
                     and not hit_human[i]
                     and not stalled[i]
                     and not (r.pos in charger_set and r.needs_charge)
-                    and self._get_target_for_robot(r) is not None
+                    and prev_targets[i] is not None
                 ):
                     agent_rewards[i] += r_cfg.idle_wait_penalty
 
-            # Charging at charging bay
-            if self.enable_battery and r.pos in charger_set and r.battery < BATTERY_MAX:
+            # Charging at charging bay (must stop/plug in at the bay to recharge)
+            if self.enable_battery and (not moved) and r.pos in charger_set and r.battery < BATTERY_MAX:
                 r.battery = min(BATTERY_MAX, r.battery + BATTERY_CHARGE_RATE)
                 r.charging_steps += 1
                 if r.needs_charge:
                     agent_rewards[i] += r_cfg.charging_bonus
 
-            # Progress shaping toward active target
-            tgt = self._get_target_for_robot(r)
+            # Progress shaping toward the active target from start of step
+            tgt = prev_targets[i]
             if tgt is not None and prev_dists[i] is not None:
                 new_d = self.layout.shortest_distance(r.pos, tgt)
                 agent_rewards[i] += r_cfg.progress_shaping * float(prev_dists[i] - new_d)
@@ -487,7 +675,10 @@ class WarehouseEnv(gym.Env):
                     r.carrying_task_id = task.task_id
                     agent_rewards[i] += r_cfg.pickup_bonus
 
-        # 7. Release new wave tasks & re-assign idle robots
+        # 7. Advance dynamic human workers AFTER robots commit moves (causal, never stepping onto robots)
+        self._step_workers()
+
+        # 8. Release new wave tasks, manage batteries/chargers, & re-assign idle robots
         self._release_and_assign_tasks()
 
         # 8. Termination / truncation
@@ -516,6 +707,13 @@ class WarehouseEnv(gym.Env):
         robot_pos_map: Dict[Coord, int] = {r.pos: r.robot_id for r in self.robots}
         worker_pos_set: Set[Coord] = {w.pos for w in self.workers}
         priorities = {r.robot_id: self._robot_priority_key(r) for r in self.robots}
+        charger_set = set(self.layout.charger_cells)
+        pinned_robots: Set[Coord] = {
+            rb.pos
+            for rb in self.robots
+            if (self.enable_battery and rb.battery <= 0.0)
+            or (self.enable_battery and rb.needs_charge and rb.pos in charger_set)
+        }
 
         n_tasks_f = float(max(1, len(self.tasks)))
         done_cnt = sum(1 for t in self.tasks if t.status == TASK_DONE)
@@ -547,9 +745,13 @@ class WarehouseEnv(gym.Env):
                 obs[i, idx + 2] = np.clip(float(d_tgt) / max_dist, 0.0, 1.0)
             idx += 3
 
-            # 4. Relative vector & BFS distance to nearest charger (3)
+            # 4. Relative vector & BFS distance to best available charger (3)
             if self.layout.charger_cells:
-                ch, d_ch = self.layout.nearest_charger(r.pos)
+                if r.needs_charge and r.assigned_charger is not None:
+                    ch = r.assigned_charger
+                    d_ch = max(0, self.layout.shortest_distance(r.pos, ch))
+                else:
+                    ch, d_ch = self._best_available_charger(r)
                 obs[i, idx] = np.clip((ch[0] - rr) / float(h), -1.0, 1.0)
                 obs[i, idx + 1] = np.clip((ch[1] - rc) / float(w), -1.0, 1.0)
                 obs[i, idx + 2] = np.clip(float(d_ch) / max_dist, 0.0, 1.0)
@@ -581,8 +783,13 @@ class WarehouseEnv(gym.Env):
                     idx += 1
 
             # 8. 1-step BFS direction hint (N, S, E, W) toward current target (4)
+            # If every static-shortest-path step is blocked by a worker or pinned robot,
+            # compute a fast dynamic-BFS detour hint around those dynamic obstacles.
             if target is not None and target != r.pos:
                 cur_d = self.layout.shortest_distance(r.pos, target)
+                dyn_blocked = (worker_pos_set | pinned_robots) - {r.pos, target}
+                best_static = []
+                unblocked_static = []
                 for a in (0, 1, 2, 3):
                     dr, dc = ACTION_DELTAS[a]
                     nr, nc = rr + dr, rc + dc
@@ -590,15 +797,44 @@ class WarehouseEnv(gym.Env):
                         self.layout.is_free(nr, nc)
                         and self.layout.shortest_distance((nr, nc), target) < cur_d
                     ):
+                        best_static.append(a)
+                        if (nr, nc) not in dyn_blocked:
+                            unblocked_static.append(a)
+                if unblocked_static:
+                    for a in unblocked_static:
+                        obs[i, idx + a] = 1.0
+                elif dyn_blocked:
+                    dyn_d = self.layout.dynamic_distances_to(target, dyn_blocked)
+                    if r.pos in dyn_d:
+                        cd = dyn_d[r.pos]
+                        for a in (0, 1, 2, 3):
+                            dr, dc = ACTION_DELTAS[a]
+                            nxt = (rr + dr, rc + dc)
+                            if nxt in dyn_d and dyn_d[nxt] < cd:
+                                obs[i, idx + a] = 1.0
+                    else:
+                        for a in best_static:
+                            obs[i, idx + a] = 1.0
+                else:
+                    for a in best_static:
                         obs[i, idx + a] = 1.0
             idx += 4
 
-            # 9. Global features (2)
+            # 9. Distance-2 directional oncoming-robot priority lookahead (N2, S2, E2, W2) (4)
+            for a in (0, 1, 2, 3):
+                dr, dc = ACTION_DELTAS[a]
+                r2, c2 = rr + 2 * dr, rc + 2 * dc
+                if (r2, c2) in robot_pos_map:
+                    other_id = robot_pos_map[(r2, c2)]
+                    obs[i, idx + a] = 1.0 if priorities[other_id] < my_prio else -1.0
+            idx += 4
+
+            # 10. Global features (2)
             obs[i, idx] = remaining_frac
             obs[i, idx + 1] = time_left_frac
             idx += 2
 
-            # 10. Normalized robot_id (1)
+            # 11. Normalized robot_id (1)
             obs[i, idx] = float(i) / float(max(1, self.n_robots - 1))
 
         return np.clip(obs, -1.0, 1.0)
@@ -614,8 +850,9 @@ class WarehouseEnv(gym.Env):
             len(urgent_done) / float(len(urgent_tasks)) if urgent_tasks else 1.0
         )
 
-        if completed:
-            avg_comp_time = float(np.mean([t.completion_time for t in completed]))
+        comp_times = [t.completion_time for t in completed if t.completion_time is not None]
+        if comp_times:
+            avg_comp_time = float(np.mean(comp_times))
         else:
             avg_comp_time = float(self.max_steps)
 

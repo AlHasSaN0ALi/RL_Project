@@ -56,16 +56,20 @@ def compute_gae(
     return advantages, returns
 
 
+# Held-out validation seeds disjoint from the 25 test seeds (EVAL_SEEDS = 1001..1025)
+VAL_SEEDS: List[int] = [9001, 9002, 9003, 9004, 9005]
+
+
 @torch.no_grad()
 def quick_eval(agent: MAPPOAgent, n_seeds: int = 3) -> Dict[str, float]:
-    """Fast deterministic validation across all 3 16x16 layouts at medium load."""
+    """Fast deterministic validation across all 3 16x16 layouts at medium load (disjoint val seeds)."""
     agent.network.eval()
     raw_comp: List[float] = []
     raw_rew: List[float] = []
     raw_coll: List[float] = []
     hyb_comp: List[float] = []
     hyb_rew: List[float] = []
-    seeds = EVAL_SEEDS[:n_seeds]
+    seeds = VAL_SEEDS[:n_seeds]
 
     for layout in LAYOUTS:
         env = WarehouseEnv(
@@ -171,8 +175,10 @@ def train(args: argparse.Namespace) -> None:
     num_updates = max(1, args.total_steps // rollout_steps)
     load_values = list(TASK_LOADS.values())
 
+    layout_probs = np.array([0.30, 0.30, 0.40], dtype=np.float64)
+
     def sample_scenario_env() -> WarehouseEnv:
-        layout = LAYOUTS[int(rng.integers(0, len(LAYOUTS)))]
+        layout = LAYOUTS[int(rng.choice(len(LAYOUTS), p=layout_probs))]
         n_tasks = load_values[int(rng.integers(0, len(load_values)))]
         return WarehouseEnv(
             layout_name=layout,
@@ -228,7 +234,12 @@ def train(args: argparse.Namespace) -> None:
 
             act_buf[step] = actions
             logp_buf[step] = logp
-            rew_buf[step] = info["agent_rewards"]
+            step_rew = info["agent_rewards"].copy()
+            # Proper Gymnasium time-limit bootstrapping on truncation
+            if trunc and not term:
+                next_gs = WarehouseEnv.build_global_state(next_obs)
+                step_rew = step_rew + args.gamma * agent.estimate_values(next_gs)
+            rew_buf[step] = step_rew
             val_buf[step] = values
             done_buf[step] = 1.0 if done else 0.0
             ep_reward += team_r

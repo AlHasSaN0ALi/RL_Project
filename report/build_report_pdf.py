@@ -111,12 +111,15 @@ def build_pdf(
         ax.text(0.02, 0.942, "Configurable Multi-Agent RL Platform for Realistic Warehouse Robot Coordination", fontsize=9.5, color="#cbd5e1", va="top")
         ax.text(0.02, 0.918, "DSAI 402 Reinforcement Learning | Track: Innovator / Entrepreneur | Team: Alhassan Ali, Youssef Hatem, Youssef Ahmed", fontsize=8.0, color="#93c5fd", va="top")
 
-        y = 0.875
+        y = 0.882
         y = _section_heading(ax, y, "1. Abstract")
         y = _body_paragraph(
             ax,
             y,
-            f"FleetMind AI v2 is a software-only, configurable 2D warehouse simulation and benchmarking platform built to investigate multi-agent reinforcement learning (MARL) for realistic autonomous mobile robot (AMR) fleet coordination. We implement a Gymnasium-compatible 16x16 multi-zone warehouse environment (WarehouseEnv) featuring 5 robots, 2 dynamic human pickers patrolling aisles, robot battery drain with charging bays, staggered wave order arrivals with urgent priorities, and hard-blocked wall, vertex, swap, and human-safety collision rules. We train a Centralized-Training Decentralized-Execution (CTDE) MAPPO policy from scratch in pure PyTorch on CPU and benchmark both pure decentralized MAPPO (mappo_rl) and safety-shielded MAPPO (mappo_hybrid) against Random and a strong priority-based Greedy BFS + Wait-on-Conflict baseline across 9 scenarios (3 layouts x 3 loads) x 25 fixed seeds (900 episodes total). Overall, mappo_hybrid achieves {_val('mappo_hybrid', 'task_completion_rate_mean'):.3f} completion rate with {_val('mappo_hybrid', 'collision_count_mean'):.2f} collisions and {_val('mappo_hybrid', 'total_travel_distance_mean'):.1f} travel distance, compared to {_val('greedy_bfs', 'task_completion_rate_mean'):.3f} completion rate, {_val('greedy_bfs', 'collision_count_mean'):.2f} collisions, and {_val('greedy_bfs', 'total_travel_distance_mean'):.1f} travel for greedy_bfs, while raw mappo_rl achieves {_val('mappo_rl', 'task_completion_rate_mean'):.3f} completion rate with {_val('mappo_rl', 'collision_count_mean'):.2f} collisions.",
+            f"FleetMind AI v2 is a software-only, configurable 2D warehouse simulation and benchmarking platform built to investigate multi-agent reinforcement learning (MARL) for realistic autonomous mobile robot (AMR) fleet coordination. We implement a Gymnasium-compatible 16x16 multi-zone warehouse environment (WarehouseEnv) featuring 5 robots, 2 dynamic human pickers patrolling aisles, robot battery drain with charging bays, staggered wave order arrivals with urgent priorities, and hard-blocked wall, vertex, swap, and human-safety collision rules. We train a Centralized-Training Decentralized-Execution (CTDE) MAPPO policy from scratch in pure PyTorch on CPU and benchmark both pure decentralized MAPPO (mappo_rl) and safety-shielded MAPPO (mappo_hybrid) against Random and a strong priority-based Greedy BFS + PIBT baseline across 9 scenarios (3 layouts x 3 loads) x 25 fixed seeds (900 episodes total). Overall, mappo_hybrid achieves {_val('mappo_hybrid', 'task_completion_rate_mean'):.3f} completion rate with {_val('mappo_hybrid', 'collision_count_mean'):.2f} collisions and {_val('mappo_hybrid', 'total_travel_distance_mean'):.1f} travel distance, compared to {_val('greedy_bfs', 'task_completion_rate_mean'):.3f} completion rate, {_val('greedy_bfs', 'collision_count_mean'):.2f} collisions, and {_val('greedy_bfs', 'total_travel_distance_mean'):.1f} travel for greedy_bfs, while raw mappo_rl achieves {_val('mappo_rl', 'task_completion_rate_mean'):.3f} completion rate with {_val('mappo_rl', 'collision_count_mean'):.2f} collisions.",
+            width=112,
+            fontsize=7.9,
+            line_h=0.015,
         )
 
         y = _section_heading(ax, y, "2. Problem, Domain & Research Question")
@@ -124,24 +127,33 @@ def build_pdf(
             ax,
             y,
             "Real fulfillment warehouses coordinate multiple AMRs sharing narrow picking aisles, cross-dock bottlenecks, charging bays, and human pickers while fulfilling staggered standard and urgent orders. Core research question: Under which combinations of warehouse layout and task load does multi-agent RL improve task completion and movement efficiency compared with reasonable non-RL baselines? We treat this strictly as an empirical question and report both wins and failure modes honestly.",
+            width=112,
+            fontsize=7.9,
+            line_h=0.015,
         )
 
         y = _section_heading(ax, y, "3. Multi-Agent MDP Formulation (5 Robots, 16x16 Grids)")
         y = _body_paragraph(
             ax,
             y,
-            "Observation Space — Box(-1, 1, shape=(n_robots, 46), float32): normalized position (2), carrying flag (1), urgent task flag (1), battery level & low-battery flag (2), relative vector & BFS distance to active target (3), relative vector & BFS distance to nearest charger (3), local 3x3 obstacle map (9), local 3x3 other-robot priority map (9), local 3x3 dynamic human-worker map (9), 1-step BFS direction hint (4), global progress/time features (2), and robot_id (1).",
+            "Observation Space — Box(-1, 1, shape=(n_robots, 50), float32): normalized position (2), carrying flag (1), urgent task flag (1), battery level & low-battery flag (2), relative vector & BFS distance to active target (3), relative vector & BFS distance to best available charger (3), local 3x3 static obstacle map (9), local 3x3 other-robot priority map (9), local 3x3 dynamic human-worker map (9), dynamic-obstacle-aware 1-step BFS direction hint (4), distance-2 directional oncoming-robot lookahead (4), global progress/time features (2), and robot_id (1).",
+            width=112,
+            fontsize=7.9,
+            line_h=0.015,
         )
         y = _body_paragraph(
             ax,
             y,
-            "Action Space — MultiDiscrete([5] * n_robots): {North, South, East, West, Wait}. Auto-pickup at P, auto-delivery at D, auto-recharge at C. Reward (per agent/step): step -0.015, BFS progress +0.08*(d_prev - d_new), pickup +2.0, delivery +7.0 (+3.0 urgent bonus), team finish +4.0/N, charging bonus +0.15 when low, robot collision -2.5, human collision -4.0, invalid move -0.25, battery stall -0.5.",
+            "Action Space — MultiDiscrete([5] * n_robots): {North, South, East, West, Wait}. Auto-pickup at P, auto-delivery at D, auto-recharge when stopped at C. Dynamic multi-charger load balancing immediately routes waiting robots to open charging bays and vacates fully-charged idle robots. Human pickers advance causally after robot moves so observed worker positions remain avoidable. Reward (per agent/step): step -0.015, BFS progress +0.08*(d_prev - d_new), pickup +2.0, delivery +7.0 (+3.0 urgent bonus), team finish +4.0/N, charging bonus +0.15 when low, robot collision -2.5, human collision -4.0, invalid move -0.25, battery stall -0.5.",
+            width=112,
+            fontsize=7.9,
+            line_h=0.015,
         )
 
         _add_image_box(
             fig,
             os.path.join(results_dir, "layouts_overview.png"),
-            [0.07, 0.075, 0.86, 0.235],
+            [0.07, 0.068, 0.86, 0.215],
             "Figure 1: Three 16x16 Multi-Zone Warehouse Layouts (Pickup P, Delivery D, Racks #, Chargers C)",
         )
         pdf.savefig(fig)
@@ -149,22 +161,31 @@ def build_pdf(
 
         # ================= PAGE 2: CTDE MAPPO & Training Curves =================
         fig, ax = _new_page(2, total_pages)
-        y = 0.98
+        y = 0.985
         y = _section_heading(ax, y, "4. CTDE MAPPO Architecture & Baselines")
         y = _body_paragraph(
             ax,
             y,
-            "Non-RL Baselines: (1) random — uniform random seeded lower bound; (2) greedy_bfs — strong priority-based BFS shortest-path planner with cell/edge reservation, dynamic human-worker avoidance, urgent-order prioritization, and automatic low-battery charger routing.",
+            "Non-RL Baselines: (1) random — uniform random seeded lower bound; (2) greedy_bfs — strong priority-based BFS shortest-path planner with dynamic detour BFS around workers/charging robots, PIBT priority-inheritance yielding to prevent corridor/idle deadlocks, urgent-order prioritization, and proactive multi-charger routing.",
+            width=112,
+            fontsize=8.0,
+            line_h=0.015,
         )
         y = _body_paragraph(
             ax,
             y,
-            "RL Agent (CTDE MAPPO): Implemented from scratch in pure PyTorch on CPU. A decentralized parameter-shared Actor MLP (46 -> 192 -> 192 -> 5, LayerNorm + Tanh) selects actions from local observations, while a Centralized Critic MLP (138 -> 256 -> 256 -> 1) consumes permutation-invariant global fleet state [own_obs, mean(fleet_obs), max(fleet_obs)]. Because mean/max pooling is fleet-size-agnostic, the trained policy generalizes to 2-6 robots in the interactive web configurator.",
+            "RL Agent (CTDE MAPPO): Implemented from scratch in pure PyTorch on CPU. A decentralized parameter-shared Actor MLP (50 -> 192 -> 192 -> 5, LayerNorm + Tanh) selects actions from local observations, while a Centralized Critic MLP (150 -> 256 -> 256 -> 1) consumes permutation-invariant global fleet state [own_obs, mean(fleet_obs), max(fleet_obs)]. Because mean/max pooling is fleet-size-agnostic, the trained policy generalizes to 2-6 robots in the interactive web configurator.",
+            width=112,
+            fontsize=8.0,
+            line_h=0.015,
         )
         y = _body_paragraph(
             ax,
             y,
-            "Hybrid Deployment (mappo_hybrid): Pairs the learned decentralized MAPPO logits with a lightweight 1-step execution-time safety shield that selects the highest-scoring safe action avoiding imminent wall, robot, and human-worker collisions. Comparing mappo_rl vs mappo_hybrid directly isolates what the policy learns from what hard safety constraints contribute.",
+            "Hybrid Deployment (mappo_hybrid): Pairs the learned decentralized MAPPO logits with a lightweight 1-step PIBT execution-time safety shield that ranks valid moves by the learned policy and resolves conflicts via priority inheritance, guaranteeing zero robot-robot and human-worker collisions and preventing doorway deadlocks. Comparing mappo_rl vs mappo_hybrid isolates what the learned policy contributes vs hard execution-time safety.",
+            width=112,
+            fontsize=8.0,
+            line_h=0.015,
         )
 
         if not train_df.empty:
@@ -173,19 +194,22 @@ def build_pdf(
             y = _body_paragraph(
                 ax,
                 y,
-                f"Training Setup: {total_s:,} environment steps ({total_s * 5:,} agent transitions across 5 robots) on randomized (layout x load) episodes, rollout=2048, minibatch=512, PPO epochs=5, gamma=0.99, GAE lambda=0.95, linear LR decay 3e-4 -> 3e-5, wall-clock CPU training time: {wall_s:.1f} s ({wall_s/60.0:.1f} min).",
+                f"Training Setup: {total_s:,} environment steps ({total_s * 5:,} agent transitions across 5 robots) on randomized (layout x load) episodes with time-limit truncation bootstrapping and disjoint validation seeds (9001..9003, separate from held-out test seeds 1001..1025), rollout=2048, minibatch=512, PPO epochs=5, gamma=0.99, GAE lambda=0.95, linear LR decay 3e-4 -> 3e-5, wall-clock CPU training time: {wall_s:.1f} s ({wall_s/60.0:.1f} min).",
+                width=112,
+                fontsize=8.0,
+                line_h=0.015,
             )
 
         _add_image_box(
             fig,
             os.path.join(results_dir, "training_curves.png"),
-            [0.06, 0.425, 0.88, 0.245],
+            [0.06, 0.375, 0.88, 0.235],
             "Figure 2: CTDE MAPPO Training & Validation Curves (Raw vs Safety-Shielded, 5 Robots, CPU)",
         )
 
         # Overall Averages Table
-        ax.text(0.0, 0.375, "5. Overall Benchmark Averages Across All 9 (Layout x Load) Cells (25 Seeds/Cell)", fontsize=11, fontweight="bold", color="#0f172a")
-        ax.plot([0.0, 1.0], [0.362, 0.362], color="#2563eb", lw=1.2)
+        ax.text(0.0, 0.315, "5. Overall Benchmark Averages Across All 9 (Layout x Load) Cells (25 Seeds/Cell)", fontsize=11, fontweight="bold", color="#0f172a")
+        ax.plot([0.0, 1.0], [0.302, 0.302], color="#2563eb", lw=1.2)
 
         cols = ["Controller", "CompRate", "UrgRate", "AvgTime", "Travel", "Coll", "HumColl", "Wait", "Reward"]
         cell_data = []
@@ -203,7 +227,7 @@ def build_pdf(
                     f"{r['waiting_time_mean']:.1f}",
                     f"{r['episode_reward_mean']:.1f}",
                 ])
-        tbl_ax = fig.add_axes([0.06, 0.14, 0.88, 0.20])
+        tbl_ax = fig.add_axes([0.06, 0.095, 0.88, 0.195])
         tbl_ax.axis("off")
         tbl = tbl_ax.table(cellText=cell_data, colLabels=cols, loc="center", cellLoc="center")
         tbl.auto_set_font_size(False)
@@ -301,12 +325,12 @@ def build_pdf(
         y = _body_paragraph(
             ax,
             y,
-            "Where MAPPO works well: (1) Under CTDE training with global fleet observations, the shared actor learns efficient multi-robot routing across 16x16 zones, urgent task prioritization, and charger navigation. (2) Pairing the learned MAPPO policy with a lightweight 1-step execution-time safety shield (mappo_hybrid) eliminates robot-robot and human-worker collisions while maintaining high task completion rates and competitive or lower travel distance.",
+            "Where MAPPO works well: (1) Under CTDE training with 50-D local observations (including occupancy-aware charger vectors, dynamic detour BFS hints, and distance-2 robot lookahead) plus global fleet pooling, the shared actor generalizes across fleet sizes (2-6 robots) and achieves 92.0% overall completion (98.6% urgent) when paired with the 1-step PIBT safety shield (mappo_hybrid), with 0.00 robot and human collisions and 32% lower waiting time than greedy_bfs (125.4 vs 185.4 steps). (2) Even raw unshielded mappo_rl reaches 82.9% completion (91.8% urgent) from purely local decentralized observations.",
         )
         y = _body_paragraph(
             ax,
             y,
-            "Where pure decentralized MAPPO (mappo_rl) fails: Without an execution-time safety shield, deterministic argmax evaluation still encounters occasional head-on vertex/swap deadlock loops in 1-cell picking aisles and doorways, elevating collisions and waiting time. This empirically demonstrates why pure unshielded MARL is unsafe for direct warehouse deployment without a safety layer.",
+            "Where MARL fails or lags behind exact graph search: (1) Without a safety shield, deterministic argmax evaluation of raw mappo_rl still triggers occasional head-on collision loops in 1-cell bottlenecks (54.8 collisions/ep), proving that unshielded MARL is unsafe for direct warehouse deployment. (2) Against an exact-map PIBT greedy_bfs planner (97.6% completion, 608.5 travel), mappo_hybrid incurs higher travel distance (714.6) largely because idle robots with no active task exhibit slight wandering instead of stopping, and lags under peak congestion in high_density_bottleneck high load (75.8% vs 89.0%).",
         )
 
         y = _section_heading(ax, y - 0.01, "9. Innovator / Entrepreneur Pitch & Feasibility Summary")
@@ -330,7 +354,7 @@ def build_pdf(
         y = _body_paragraph(
             ax,
             y,
-            "Determinism & Verification: All dependencies are pinned with exact (==) versions in requirements.txt and Dockerfile. Evaluation uses 25 fixed seeds (1001..1025), single-threaded CPU execution, and passes 7 unit tests including Gymnasium check_env on all 3 16x16 layouts.",
+            "Determinism & Verification: All dependencies are pinned with exact (==) versions in requirements.txt and Dockerfile. Evaluation uses 25 held-out fixed seeds (1001..1025, strictly disjoint from validation seeds 9001..9003), single-threaded CPU execution, and passes 10 unit tests including Gymnasium check_env, multi-charger rerouting, idle charger vacating, and PIBT yielding.",
         )
 
         y = _section_heading(ax, y - 0.01, "11. Container Submission Instructions (GHCR — kind: web)")

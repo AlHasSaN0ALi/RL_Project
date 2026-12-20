@@ -155,6 +155,115 @@ class TestWarehouseEnvV2(unittest.TestCase):
         self.assertEqual(info2["metrics"]["task_completion_rate"], 1.0)
         self.assertEqual(info2["metrics"]["urgent_completion_rate"], 1.0)
 
+    def test_waiting_robot_reroutes_to_available_charger(self) -> None:
+        """If one charger is occupied, a second low-battery robot routes to another free charger."""
+        env = WarehouseEnv(
+            layout_name="fulfillment_aisles",
+            n_robots=2,
+            n_tasks=2,
+            n_workers=0,
+            max_steps=40,
+            enable_battery=True,
+        )
+        env.reset(seed=21)
+        c0 = env.layout.charger_cells[0]  # (0, 6)
+        # Robot 0 is actively charging at c0
+        env.robots[0].pos = c0
+        env.robots[0].battery = 30.0
+        env.robots[0].needs_charge = True
+        env.robots[0].carrying_task_id = None
+        env.robots[0].assigned_task_id = None
+
+        # Robot 1 is right next to c0 and also needs charge while other chargers are open
+        env.robots[1].pos = (c0[0], c0[1] - 1)
+        env.robots[1].battery = 20.0
+        env.robots[1].needs_charge = True
+        env.robots[1].carrying_task_id = None
+        env.robots[1].assigned_task_id = None
+
+        env._assign_chargers()
+        self.assertEqual(env.robots[0].assigned_charger, c0)
+        self.assertIsNotNone(env.robots[1].assigned_charger)
+        self.assertNotEqual(env.robots[1].assigned_charger, c0)
+        self.assertIn(env.robots[1].assigned_charger, env.layout.charger_cells)
+
+        # Verify GreedyBFS moves Robot 1 away from occupied c0 toward its open charger
+        ctrl = GreedyBFSController()
+        obs = env._get_obs()
+        actions = ctrl.select_actions(obs, env)
+        self.assertEqual(actions[0], ACTION_WAIT)
+        self.assertNotEqual(actions[1], ACTION_WAIT)
+        env.step(actions)
+        self.assertEqual(env.robots[0].pos, c0)
+        self.assertNotEqual(env.robots[1].pos, (c0[0], c0[1] - 1))
+
+    def test_idle_robot_vacates_charging_station(self) -> None:
+        """A fully-charged idle robot steps off the charging bay instead of blocking it."""
+        env = WarehouseEnv(
+            layout_name="high_density_bottleneck",
+            n_robots=1,
+            n_tasks=1,
+            n_workers=0,
+            max_steps=30,
+            enable_battery=True,
+            staggered_tasks=False,
+        )
+        env.reset(seed=5)
+        charger = env.layout.charger_cells[1]  # (0, 11)
+        env.tasks[0].status = TASK_DONE
+        env.tasks[0].completed_step = 1
+        env.robots[0].pos = charger
+        env.robots[0].battery = 100.0
+        env.robots[0].needs_charge = False
+        env.robots[0].carrying_task_id = None
+        env.robots[0].assigned_task_id = None
+
+        target = env._get_target_for_robot(env.robots[0])
+        self.assertIsNotNone(target)
+        self.assertNotIn(target, env.layout.charger_cells)
+
+        ctrl = GreedyBFSController()
+        actions = ctrl.select_actions(env._get_obs(), env)
+        env.step(actions)
+        self.assertNotEqual(env.robots[0].pos, charger)
+
+    def test_pibt_idle_robot_yields_to_carrying_robot(self) -> None:
+        """An idle robot in a corridor yields via PIBT so a carrying robot never deadlocks."""
+        env = WarehouseEnv(
+            layout_name="high_density_bottleneck",
+            n_robots=2,
+            n_tasks=1,
+            n_workers=0,
+            max_steps=30,
+            enable_battery=False,
+            staggered_tasks=False,
+        )
+        env.reset(seed=9)
+        env.tasks = [
+            Task(
+                task_id=0,
+                pickup=(0, 8),
+                delivery=(0, 15),
+                created_step=0,
+                priority=1,
+                status=TASK_CARRIED,
+                assigned_robot=1,
+            )
+        ]
+        env.robots[0].pos = (0, 11)  # Idle robot blocking row 0
+        env.robots[0].carrying_task_id = None
+        env.robots[0].assigned_task_id = None
+        env.robots[1].pos = (0, 10)  # Carrying robot heading East to (0, 15)
+        env.robots[1].carrying_task_id = 0
+        env.robots[1].assigned_task_id = None
+
+        ctrl = GreedyBFSController()
+        actions = ctrl.select_actions(env._get_obs(), env)
+        _, _, _, _, info = env.step(actions)
+        self.assertEqual(env.robots[1].pos, (0, 11))
+        self.assertNotEqual(env.robots[0].pos, (0, 11))
+        self.assertEqual(info["metrics"]["collision_count"], 0.0)
+
     def test_greedy_baseline_and_determinism(self) -> None:
         ctrl = GreedyBFSController()
         env1 = WarehouseEnv(layout_name="cross_dock_hub", n_robots=5, n_tasks=14, max_steps=60)
@@ -172,6 +281,8 @@ class TestWarehouseEnvV2(unittest.TestCase):
             np.testing.assert_array_equal(o1, o2)
             if t1 or tr1:
                 break
+        self.assertEqual(env1.get_metrics()["collision_count"], 0.0)
+        self.assertEqual(env1.get_metrics()["human_collisions"], 0.0)
 
 
 if __name__ == "__main__":

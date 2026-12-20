@@ -1,4 +1,4 @@
-"""Non-RL baseline controllers and execution-time safety shield for FleetMind AI v2."""
+"""Non-RL baseline controllers and PIBT execution-time safety shield for FleetMind AI v2."""
 
 from __future__ import annotations
 
@@ -40,15 +40,107 @@ class RandomController(BaseController):
         return self._rng.integers(0, N_ACTIONS, size=env.n_robots, dtype=np.int64)
 
 
+def _resolve_pibt(
+    env: WarehouseEnv,
+    ranked_candidates: List[List[Tuple[int, Coord]]],
+) -> np.ndarray:
+    """Resolve simultaneous 1-step actions via Priority Inheritance with Backtracking (PIBT).
+
+    Guarantees:
+    - Zero static wall collisions and zero collisions with current human worker positions.
+    - Zero robot-robot vertex or head-on swap collisions.
+    - Idle or lower-priority robots step aside when a higher-priority robot needs their cell,
+      preventing corridor, doorway, and idle-robot deadlocks.
+    - Battery-depleted robots and robots actively recharging on a charging bay stay pinned.
+    """
+    n = env.n_robots
+    cur_pos: List[Coord] = [r.pos for r in env.robots]
+    charger_set: Set[Coord] = set(env.layout.charger_cells)
+    actions = np.full(n, ACTION_WAIT, dtype=np.int64)
+
+    planned: Dict[int, Coord] = {}
+    reserved_cells: Set[Coord] = set()
+    reserved_edges: Set[Tuple[Coord, Coord]] = set()
+
+    # Pre-pin robots that must stay stationary this step
+    for i, r in enumerate(env.robots):
+        stalled = env.enable_battery and r.battery <= 0.0
+        actively_charging = (
+            env.enable_battery and r.needs_charge and (r.pos in charger_set)
+        )
+        if stalled or actively_charging:
+            actions[i] = ACTION_WAIT
+            planned[i] = r.pos
+            reserved_cells.add(r.pos)
+
+    order = sorted(range(n), key=lambda i: env._robot_priority_key(env.robots[i]))
+
+    def pibt(i: int, stack: Set[int]) -> bool:
+        if i in planned:
+            return True
+        stack.add(i)
+        pos = cur_pos[i]
+
+        for act, nxt in ranked_candidates[i]:
+            if nxt in reserved_cells:
+                continue
+            if nxt != pos and (nxt, pos) in reserved_edges:
+                continue
+
+            occupant: Optional[int] = None
+            if nxt != pos:
+                for j in range(n):
+                    if j != i and j not in planned and cur_pos[j] == nxt:
+                        occupant = j
+                        break
+
+            # Disallow cyclic pushes
+            if occupant is not None and occupant in stack:
+                continue
+
+            reserved_cells.add(nxt)
+            if nxt != pos:
+                reserved_edges.add((pos, nxt))
+
+            if occupant is not None:
+                if pibt(occupant, stack):
+                    actions[i] = act
+                    planned[i] = nxt
+                    stack.discard(i)
+                    return True
+                # Backtrack tentative reservation
+                reserved_cells.discard(nxt)
+                if nxt != pos:
+                    reserved_edges.discard((pos, nxt))
+                continue
+
+            actions[i] = act
+            planned[i] = nxt
+            stack.discard(i)
+            return True
+
+        stack.discard(i)
+        return False
+
+    for i in order:
+        if i in planned:
+            continue
+        if not pibt(i, set()):
+            actions[i] = ACTION_WAIT
+            planned[i] = cur_pos[i]
+            reserved_cells.add(cur_pos[i])
+
+    return actions
+
+
 class GreedyBFSController(BaseController):
-    """Strong rule-based baseline: priority BFS + wait-on-conflict + worker & battery awareness.
+    """Strong rule-based baseline: priority BFS + PIBT yielding + worker & multi-charger awareness.
 
     Priority ordering:
-    1. Carrying urgent > carrying normal > empty urgent > empty normal > charging.
+    1. Carrying urgent > carrying normal > charging (lowest battery) > empty urgent > empty normal > idle.
     2. Shorter BFS distance to target, then lower robot_id.
-    Higher-priority robots reserve their next cell and traversed edge; lower-priority robots
-    pick the best conflict-free neighbor (avoiding static walls, reserved cells/edges, and
-    human workers) or WAIT.
+    Uses PIBT priority-inheritance yielding so active robots can pass idle or lower-priority
+    robots in narrow 1-cell corridors without deadlocking.
     """
 
     name = "greedy_bfs"
@@ -56,100 +148,97 @@ class GreedyBFSController(BaseController):
     def select_actions(self, obs: np.ndarray, env: WarehouseEnv) -> np.ndarray:
         layout = env.layout
         n = env.n_robots
-        actions = np.full(n, ACTION_WAIT, dtype=np.int64)
-
-        cur_pos: List[Coord] = [r.pos for r in env.robots]
-        targets: List[Optional[Coord]] = [env._get_target_for_robot(r) for r in env.robots]
         worker_cells: Set[Coord] = {w.pos for w in env.workers}
+        charger_set: Set[Coord] = set(layout.charger_cells)
+        pinned_robots: Set[Coord] = {
+            rb.pos
+            for rb in env.robots
+            if (env.enable_battery and rb.battery <= 0.0)
+            or (env.enable_battery and rb.needs_charge and rb.pos in charger_set)
+        }
+        ranked_candidates: List[List[Tuple[int, Coord]]] = []
 
-        order = sorted(range(n), key=lambda i: env._robot_priority_key(env.robots[i]))
+        for i in range(n):
+            r = env.robots[i]
+            pos = r.pos
+            target = env._get_target_for_robot(r)
 
-        reserved_cells: Set[Coord] = set()
-        reserved_edges: Set[Tuple[Coord, Coord]] = set()
-        planned_pos: Dict[int, Coord] = {}
-
-        for i in order:
-            pos = cur_pos[i]
-            target = targets[i]
-
-            if target is None or pos == target or (env.enable_battery and env.robots[i].battery <= 0.0):
-                actions[i] = ACTION_WAIT
-                reserved_cells.add(pos)
-                planned_pos[i] = pos
+            if target is None or pos == target:
+                # Stay put by default, but keep valid adjacent cells as yield escapes if pushed
+                cands: List[Tuple[int, Coord]] = [(ACTION_WAIT, pos)]
+                for a in (0, 1, 2, 3):
+                    dr, dc = ACTION_DELTAS[a]
+                    nr, nc = pos[0] + dr, pos[1] + dc
+                    if layout.is_free(nr, nc) and (nr, nc) not in worker_cells:
+                        cands.append((a, (nr, nc)))
+                ranked_candidates.append(cands)
                 continue
 
             cur_d = layout.shortest_distance(pos, target)
-            candidates: List[Tuple[int, int, Coord, int]] = []
+            dyn_blocked = (worker_cells | pinned_robots) - {pos, target}
+
+            # Check if at least one static-BFS-improving move is clear of dynamic blockers
+            has_clear_static = False
             for a in (0, 1, 2, 3):
                 dr, dc = ACTION_DELTAS[a]
                 nr, nc = pos[0] + dr, pos[1] + dc
-                if not layout.is_free(nr, nc) or (nr, nc) in worker_cells:
-                    continue
-                nd = layout.shortest_distance((nr, nc), target)
-                rank = 0 if nd < cur_d else (1 if nd == cur_d else 2)
-                candidates.append((rank, nd, (nr, nc), a))
-            candidates.sort(key=lambda x: (x[0], x[1], x[3]))
-            candidates.append((3, cur_d, pos, ACTION_WAIT))
-
-            chosen_action = ACTION_WAIT
-            chosen_next = pos
-            for _, _, nxt, act in candidates:
-                if nxt in reserved_cells:
-                    continue
-                if nxt != pos and (nxt, pos) in reserved_edges:
-                    continue
-                if nxt != pos and any(
-                    j not in planned_pos and cur_pos[j] == nxt for j in range(n)
+                if (
+                    layout.is_free(nr, nc)
+                    and (nr, nc) not in dyn_blocked
+                    and layout.shortest_distance((nr, nc), target) < cur_d
                 ):
+                    has_clear_static = True
+                    break
+
+            dyn_d: Optional[Dict[Coord, int]] = None
+            if not has_clear_static and dyn_blocked:
+                cand_dyn = layout.dynamic_distances_to(target, dyn_blocked)
+                if pos in cand_dyn:
+                    dyn_d = cand_dyn
+
+            ref_d = dyn_d[pos] if dyn_d is not None else cur_d
+            scored: List[Tuple[int, int, int, Coord]] = []
+            for a in (0, 1, 2, 3):
+                dr, dc = ACTION_DELTAS[a]
+                nr, nc = pos[0] + dr, pos[1] + dc
+                nxt = (nr, nc)
+                if not layout.is_free(nr, nc) or nxt in worker_cells:
                     continue
-                chosen_action = act
-                chosen_next = nxt
-                break
+                if dyn_d is not None:
+                    nd = dyn_d.get(nxt, ref_d + 2)
+                else:
+                    nd = layout.shortest_distance(nxt, target)
+                # Prefer moving closer (0), then sidestepping equal dist (1),
+                # then waiting (2), then stepping back to yield (3)
+                rank = 0 if nd < ref_d else (1 if nd == ref_d else 3)
+                scored.append((rank, nd, a, nxt))
+            scored.append((2, ref_d, ACTION_WAIT, pos))
+            scored.sort(key=lambda x: (x[0], x[1], x[2]))
+            ranked_candidates.append([(act, nxt) for _, _, act, nxt in scored])
 
-            actions[i] = chosen_action
-            reserved_cells.add(chosen_next)
-            if chosen_next != pos:
-                reserved_edges.add((pos, chosen_next))
-            planned_pos[i] = chosen_next
-
-        return actions
+        return _resolve_pibt(env, ranked_candidates)
 
 
 def apply_safety_shield(
     action_logits: np.ndarray,
     env: WarehouseEnv,
 ) -> np.ndarray:
-    """Lightweight 1-step execution-time safety shield for hybrid MARL deployment.
+    """Lightweight 1-step PIBT execution-time safety shield for hybrid MARL deployment.
 
-    Ranks each robot's 5 actions by the learned MAPPO policy logits (highest first) and
-    selects the highest-scoring action that avoids walls, dynamic human workers, and
-    imminent robot-robot vertex/swap collisions (priority-ordered).
+    Ranks each robot's 5 valid actions by the learned MAPPO policy logits (highest first)
+    and resolves multi-robot conflicts via priority inheritance, avoiding static walls,
+    dynamic human workers, and robot-robot vertex/swap collisions & doorway deadlocks.
     """
     layout = env.layout
     n = env.n_robots
-    actions = np.full(n, ACTION_WAIT, dtype=np.int64)
-    cur_pos: List[Coord] = [r.pos for r in env.robots]
     worker_cells: Set[Coord] = {w.pos for w in env.workers}
+    ranked_candidates: List[List[Tuple[int, Coord]]] = []
 
-    order = sorted(range(n), key=lambda i: env._robot_priority_key(env.robots[i]))
-    reserved_cells: Set[Coord] = set()
-    reserved_edges: Set[Tuple[Coord, Coord]] = set()
-    planned_pos: Dict[int, Coord] = {}
-
-    for i in order:
-        pos = cur_pos[i]
-        if env.enable_battery and env.robots[i].battery <= 0.0:
-            actions[i] = ACTION_WAIT
-            reserved_cells.add(pos)
-            planned_pos[i] = pos
-            continue
-
-        # Sort actions descending by learned policy preference
-        ranked_actions = np.argsort(-action_logits[i]).tolist()
-        chosen_action = ACTION_WAIT
-        chosen_next = pos
-
-        for a in ranked_actions:
+    for i in range(n):
+        pos = env.robots[i].pos
+        ordered_acts = np.argsort(-action_logits[i]).tolist()
+        cands: List[Tuple[int, Coord]] = []
+        for a in ordered_acts:
             a = int(a)
             dr, dc = ACTION_DELTAS[a]
             nr, nc = pos[0] + dr, pos[1] + dc
@@ -157,22 +246,9 @@ def apply_safety_shield(
             if a != ACTION_WAIT:
                 if not layout.is_free(nr, nc) or nxt in worker_cells:
                     continue
-            if nxt in reserved_cells:
-                continue
-            if nxt != pos and (nxt, pos) in reserved_edges:
-                continue
-            if nxt != pos and any(
-                j not in planned_pos and cur_pos[j] == nxt for j in range(n)
-            ):
-                continue
-            chosen_action = a
-            chosen_next = nxt
-            break
+            cands.append((a, nxt))
+        if not cands:
+            cands.append((ACTION_WAIT, pos))
+        ranked_candidates.append(cands)
 
-        actions[i] = chosen_action
-        reserved_cells.add(chosen_next)
-        if chosen_next != pos:
-            reserved_edges.add((pos, chosen_next))
-        planned_pos[i] = chosen_next
-
-    return actions
+    return _resolve_pibt(env, ranked_candidates)

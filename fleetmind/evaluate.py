@@ -145,9 +145,10 @@ def evaluate_suite(
 
 
 def format_summary_tables(summary_df: pd.DataFrame) -> str:
+    n_ep = int(summary_df["n_episodes"].iloc[0]) if not summary_df.empty else len(EVAL_SEEDS)
     lines: List[str] = []
     lines.append("=" * 116)
-    lines.append("FLEETMIND AI v2 — 16x16 5-ROBOT BENCHMARK SUMMARY (mean +/- std across 25 fixed seeds)")
+    lines.append(f"FLEETMIND AI v2 — 16x16 5-ROBOT BENCHMARK SUMMARY (mean +/- std across {n_ep} fixed seeds)")
     lines.append("=" * 116)
     lines.append(
         f"{'Layout':<24} {'Load':<7} {'Controller':<13} "

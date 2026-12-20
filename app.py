@@ -76,7 +76,7 @@ def _log_run_to_out(record: Dict[str, object]) -> Optional[str]:
     try:
         runs_dir = os.path.join(out_root, "runs")
         os.makedirs(runs_dir, exist_ok=True)
-        ts = dt.datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
+        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         json_path = os.path.join(runs_dir, f"run_{ts}.json")
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(record, f, indent=2)
@@ -207,6 +207,26 @@ def render_warehouse_figure(env: WarehouseEnv, title: str = "") -> plt.Figure:
     return fig
 
 
+def _describe_robot_status(env: WarehouseEnv, r) -> str:
+    charger_set = set(env.layout.charger_cells)
+    if env.enable_battery and r.battery <= 0.0:
+        return "Battery Stalled"
+    if env.enable_battery and r.needs_charge:
+        if r.pos in charger_set:
+            return f"Charging @ {r.pos}"
+        tgt = env._get_target_for_robot(r)
+        return f"To Charger {tgt}" if tgt is not None else "Seeking Charger"
+    if r.carrying_task_id is not None:
+        t = env.tasks[r.carrying_task_id]
+        return f"Carrying{' (Urgent)' if t.is_urgent else ''} -> {t.delivery}"
+    if r.assigned_task_id is not None:
+        t = env.tasks[r.assigned_task_id]
+        return f"To Pickup{' (Urgent)' if t.is_urgent else ''} -> {t.pickup}"
+    if env.enable_battery and r.pos in charger_set:
+        return "Vacating Charger"
+    return "Idle"
+
+
 def _simulate_trajectory(
     env: WarehouseEnv,
     controller: BaseController,
@@ -223,10 +243,18 @@ def _simulate_trajectory(
         return {
             "step": step_i,
             "robots": [
-                (r.robot_id, r.pos, r.carrying_task_id, round(r.battery, 1), r.needs_charge)
+                (
+                    r.robot_id,
+                    r.pos,
+                    r.carrying_task_id,
+                    round(r.battery, 1),
+                    r.needs_charge,
+                    _describe_robot_status(env, r),
+                )
                 for r in env.robots
             ],
             "workers": [(w.worker_id, w.pos) for w in env.workers],
+            "task_statuses": [t.status for t in env.tasks],
             "metrics": env.get_metrics(),
             "cum_reward": round(total_rew, 2),
         }
@@ -248,8 +276,9 @@ def _simulate_trajectory(
 
 
 def _apply_snapshot_to_env(env: WarehouseEnv, snapshot: Dict[str, object]) -> None:
-    """Restore robot & worker positions from a snapshot for visual rendering."""
-    for rid, pos, carrying, bat, needs_ch in snapshot["robots"]:
+    """Restore robot, worker, and task states from a snapshot for accurate visual rendering."""
+    for rb_tuple in snapshot["robots"]:
+        rid, pos, carrying, bat, needs_ch = rb_tuple[:5]
         env.robots[rid].pos = pos
         env.robots[rid].carrying_task_id = carrying
         env.robots[rid].battery = bat
@@ -257,6 +286,10 @@ def _apply_snapshot_to_env(env: WarehouseEnv, snapshot: Dict[str, object]) -> No
     for wid, wpos in snapshot["workers"]:
         if wid < len(env.workers):
             env.workers[wid].pos = wpos
+    task_statuses = snapshot.get("task_statuses")
+    if task_statuses is not None:
+        for t, st_code in zip(env.tasks, task_statuses):
+            t.status = st_code
 
 
 def main() -> None:
@@ -378,12 +411,12 @@ def main() -> None:
 
             robot_rows = [
                 {
-                    "Robot": f"R{rid}",
-                    "Pos": str(pos),
-                    "Status": "Charging" if nch else ("Carrying" if car is not None else "Active/Idle"),
-                    "Battery %": f"{bat:.1f}%",
+                    "Robot": f"R{rb[0]}",
+                    "Pos": str(rb[1]),
+                    "Status": rb[5] if len(rb) > 5 else ("Charging" if rb[4] else ("Carrying" if rb[2] is not None else "Idle")),
+                    "Battery %": f"{rb[3]:.1f}%",
                 }
-                for rid, pos, car, bat, nch in snaps[idx]["robots"]
+                for rb in snaps[idx]["robots"]
             ]
             table_slot.dataframe(pd.DataFrame(robot_rows), use_container_width=True, hide_index=True)
 
@@ -469,6 +502,24 @@ def main() -> None:
         st.subheader("Configure a Custom Warehouse Map")
         st.caption("Edit the 16×16 ASCII grid directly (`.` floor, `#` rack/wall, `P` pickup, `D` delivery, `C` charger) and test any controller on your custom warehouse.")
         base_rows = "\n".join(get_layout(layout_name).to_raw_rows())
+        # Optionally load a custom ASCII layout file mounted read-only in /data
+        data_txt_files = []
+        if os.path.isdir(DATA_DIR):
+            try:
+                data_txt_files = sorted(f for f in os.listdir(DATA_DIR) if f.endswith(".txt"))
+            except OSError:
+                data_txt_files = []
+        if data_txt_files:
+            chosen_data_file = st.selectbox(
+                "Load layout from /data (optional)",
+                ["(Use sidebar layout)"] + data_txt_files,
+            )
+            if chosen_data_file != "(Use sidebar layout)":
+                try:
+                    with open(os.path.join(DATA_DIR, chosen_data_file), "r", encoding="utf-8") as df:
+                        base_rows = df.read().strip()
+                except OSError:
+                    st.warning(f"Could not read {chosen_data_file} from {DATA_DIR}.")
         grid_text = st.text_area("Warehouse Grid", value=base_rows, height=340)
         if st.button("🧱 Test Custom Layout", type="primary"):
             try:

@@ -66,7 +66,7 @@ def plot_layouts_overview(out_dir: str) -> None:
         Patch(facecolor="#eab308", label="Charger (C)"),
     ]
     fig.legend(handles=legend_items, loc="lower center", ncol=5, frameon=False, fontsize=9)
-    plt.tight_layout(rect=[0, 0.08, 1, 1])
+    plt.tight_layout(rect=[0, 0.08, 1, 0.94])
     plt.savefig(os.path.join(out_dir, "layouts_overview.png"), dpi=160)
     plt.close(fig)
 

@@ -102,6 +102,35 @@ class WarehouseLayout:
     def shortest_distance(self, src: Coord, dst: Coord) -> int:
         return int(self.dist_map[src[0], src[1], dst[0], dst[1]])
 
+    def dynamic_distances_to(
+        self,
+        dst: Coord,
+        blocked: set[Coord],
+    ) -> Dict[Coord, int]:
+        """Fast single-target BFS distances on the 16x16 grid avoiding dynamic obstacles."""
+        if not self.is_free(dst[0], dst[1]):
+            return {}
+        dists: Dict[Coord, int] = {dst: 0}
+        q = deque([dst])
+        h, w = self.height, self.width
+        obs = self.obstacles
+        while q:
+            r, c = q.popleft()
+            d = dists[(r, c)] + 1
+            for dr, dc in ((-1, 0), (1, 0), (0, 1), (0, -1)):
+                nr, nc = r + dr, c + dc
+                nxt = (nr, nc)
+                if (
+                    0 <= nr < h
+                    and 0 <= nc < w
+                    and not obs[nr, nc]
+                    and nxt not in blocked
+                    and nxt not in dists
+                ):
+                    dists[nxt] = d
+                    q.append(nxt)
+        return dists
+
     def nearest_charger(self, pos: Coord) -> Tuple[Coord, int]:
         """Return (nearest_charger_coord, bfs_distance) or (pos, 0) if none exist."""
         if not self.charger_cells:
