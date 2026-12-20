@@ -1,0 +1,46 @@
+{
+  "random": {
+    "task_completion_rate": 0.0,
+    "urgent_completion_rate": 0.0533,
+    "avg_task_completion_time": 200.0,
+    "total_travel_distance": 577.0,
+    "collision_count": 16.85,
+    "human_collisions": 4.68,
+    "waiting_time": 423.0,
+    "unfinished_tasks": 14.0,
+    "episode_reward": -129.92
+  },
+  "greedy_bfs": {
+    "task_completion_rate": 0.8759,
+    "urgent_completion_rate": 0.9277,
+    "avg_task_completion_time": 60.3,
+    "total_travel_distance": 672.42,
+    "collision_count": 6.48,
+    "human_collisions": 6.25,
+    "waiting_time": 284.47,
+    "unfinished_tasks": 1.59,
+    "episode_reward": 114.23
+  },
+  "mappo_rl": {
+    "task_completion_rate": 0.6833,
+    "urgent_completion_rate": 0.8409,
+    "avg_task_completion_time": 57.51,
+    "total_travel_distance": 453.64,
+    "collision_count": 115.15,
+    "human_collisions": 1.72,
+    "waiting_time": 482.52,
+    "unfinished_tasks": 4.96,
+    "episode_reward": -185.82
+  },
+  "mappo_hybrid": {
+    "task_completion_rate": 0.7596,
+    "urgent_completion_rate": 0.8824,
+    "avg_task_completion_time": 57.8,
+    "total_travel_distance": 501.76,
+    "collision_count": 1.65,
+    "human_collisions": 1.65,
+    "waiting_time": 398.38,
+    "unfinished_tasks": 3.82,
+    "episode_reward": 114.52
+  }
+}
